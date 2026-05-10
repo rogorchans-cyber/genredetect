@@ -12,7 +12,7 @@ import {
 } from 'lucide-react';
 import { analyzeAudioFile } from './audioAnalysis.js';
 
-const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8787';
+const API_URL = import.meta.env.VITE_API_URL || '';
 
 export default function App() {
   const [file, setFile] = useState(null);
@@ -47,18 +47,30 @@ export default function App() {
     setStatus('reading');
 
     try {
-      const [metadata, browserAnalysis] = await Promise.all([
-        fetchEmbeddedMetadata(nextFile),
-        analyzeAudioFile(nextFile)
-      ]);
-
-      const waveform = await buildWaveform(nextFile);
+      const [browserAnalysis, waveform] = await Promise.all([analyzeAudioFile(nextFile), buildWaveform(nextFile)]);
       const enrichedAnalysis = { ...browserAnalysis, waveform };
-      setEmbeddedMetadata(metadata);
       setClientAnalysis(enrichedAnalysis);
+
+      const metadata = await fetchEmbeddedMetadata(nextFile).catch(() => ({
+        file: {
+          name: nextFile.name,
+          type: nextFile.type || 'unknown',
+          size: nextFile.size
+        },
+        format: {
+          duration: enrichedAnalysis.duration,
+          sampleRate: enrichedAnalysis.sampleRate,
+          numberOfChannels: enrichedAnalysis.channels,
+          bitrate: enrichedAnalysis.file.estimatedBitrate
+        },
+        tags: {},
+        warning: 'Embedded metadata API is unavailable, so only browser-decoded metadata is shown.'
+      }));
+
+      setEmbeddedMetadata(metadata);
       setStatus('thinking');
 
-      const ai = await fetchAiAnalysis(enrichedAnalysis, metadata);
+      const ai = await fetchAiAnalysis(enrichedAnalysis, metadata).catch(() => buildBrowserFallback(enrichedAnalysis, metadata));
       setAiAnalysis(ai);
       setStatus('complete');
     } catch (analysisError) {
@@ -324,7 +336,9 @@ function technicalRows(client, metadata) {
 
 function tagRows(metadata) {
   if (!metadata?.tags) return [];
-  return Object.entries(metadata.tags);
+  const rows = Object.entries(metadata.tags);
+  if (metadata.warning) rows.push(['Warning', metadata.warning]);
+  return rows;
 }
 
 function featureRows(client) {
@@ -387,4 +401,46 @@ function seconds(value) {
 function bitrate(value) {
   if (!value) return undefined;
   return `${Math.round(value / 1000)} kbps`;
+}
+
+function buildBrowserFallback(clientAnalysis, embeddedMetadata) {
+  const genreTag = embeddedMetadata?.tags?.genre;
+  const genre = Array.isArray(genreTag) ? genreTag[0] : genreTag;
+  const bpm = clientAnalysis.tempo?.bpm || null;
+  const key = clientAnalysis.key?.name || null;
+  const brightness = clientAnalysis.spectral?.centroidHz || 0;
+
+  return {
+    source: 'browser-fallback',
+    warning: 'Backend AI is unavailable in this preview, so these are browser-only estimates. Add GROQ_API_KEY and make sure the API server is running for Groq analysis.',
+    result: {
+      genre: genre || inferGenreFromFeatures(bpm, brightness),
+      subgenres: genre ? [genre] : [],
+      bpm,
+      key,
+      confidence: genre ? 0.6 : 0.32,
+      mood: inferMoodFromFeatures(bpm, brightness),
+      instruments: [],
+      productionNotes: [
+        `RMS loudness estimate: ${clientAnalysis.loudness?.rmsDb} dB`,
+        `Spectral centroid estimate: ${brightness} Hz`
+      ],
+      caveats: ['Genre is a rough local estimate without Groq Cloud AI or a trained audio classifier.']
+    }
+  };
+}
+
+function inferGenreFromFeatures(bpm, brightness) {
+  if (bpm >= 128 && brightness > 2300) return 'Electronic / Dance';
+  if (bpm >= 115 && brightness > 1800) return 'Pop / Dance';
+  if (bpm >= 85 && bpm <= 105) return 'Hip-Hop / R&B';
+  if (bpm > 0 && bpm < 85) return 'Ambient / Ballad';
+  return 'Unknown';
+}
+
+function inferMoodFromFeatures(bpm, brightness) {
+  if (bpm >= 128 && brightness > 2200) return 'high-energy, bright';
+  if (bpm >= 110) return 'rhythmic, driving';
+  if (bpm > 0 && bpm < 90) return 'slow, restrained';
+  return 'balanced';
 }
